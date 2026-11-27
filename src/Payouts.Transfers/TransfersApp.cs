@@ -30,11 +30,14 @@ public sealed record CreateTransferRequest(
 }
 
 public sealed record TransferView(Guid Id, string State, string Outcome, DateTimeOffset? TimeoutAt, int StepAttempts,
-    string? FailureReason, string? BankReference, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt)
+    string? FailureReason, string? BankReference, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string? Attention,
+    bool Inconsistent)
 {
-    public static TransferView From(Transfer t) => new(t.Id, t.State.ToString(), t.IsTerminal ? t.State.ToString() : "Pending",
+    // NeedsAttention is not final: the expected reply still moves the transfer on.
+    public static TransferView From(Transfer t) => new(t.Id, t.State.ToString(),
+        t.IsTerminal ? t.State.ToString() : t.Attention is not null ? "NeedsAttention" : "Pending",
         t.TimeoutAt, t.StepAttempts, t.State == TransferState.Failed ? t.FailureReason?.ToString() : null, t.BankReference,
-        t.CreatedAt, t.UpdatedAt);
+        t.CreatedAt, t.UpdatedAt, t.Attention?.ToString(), t.Inconsistent);
 }
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
@@ -67,6 +70,7 @@ public static partial class TransfersApp
             .ValidateDataAnnotations()
             .ValidateOnStart();
         builder.Services.AddSingleton(provider => provider.GetRequiredService<IOptions<SagaTimeouts>>().Value);
+        builder.Services.AddHostedService<TimeoutWatchdog>();
 
         var app = builder.Build();
         app.MapHealthChecks("/health");
@@ -86,8 +90,9 @@ public static partial class TransfersApp
         // The row, ReserveFunds and the first timeout commit together.
         var (transfer, reserve) = Transfer.Create(request, clock.GetUtcNow(), timeouts);
         outbox.DbContext.Transfers.Add(transfer);
-        var timeout = transfer.CurrentTimeout(timeouts);
-        await outbox.SendAsync(reserve, new DeliveryOptions { CorrelationId = transfer.Id.ToString() });
+        var timeout = transfer.CurrentTimeout();
+        // A reserve older than its timeout is already being released.
+        await outbox.SendAsync(reserve, new DeliveryOptions { CorrelationId = transfer.Id.ToString(), DeliverWithin = timeouts.AccountsReply });
         await outbox.ScheduleAsync(timeout, timeout.Delay, new DeliveryOptions { CorrelationId = transfer.Id.ToString() });
         try
         {

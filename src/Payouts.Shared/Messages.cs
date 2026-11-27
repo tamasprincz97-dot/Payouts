@@ -20,6 +20,9 @@ public sealed record FundsReservationFailed(Guid TransferId, ReservationFailureR
 public sealed record FundsReleased(Guid TransferId) : ICorrelatedByTransfer;
 public sealed record FundsSettled(Guid TransferId) : ICorrelatedByTransfer;
 
+// Accounts already stored the opposite outcome. Not retried: the saga stops and flags the transfer.
+public sealed record FundsCommandRefused(Guid TransferId, FundsRefusalReason Reason) : ICorrelatedByTransfer;
+
 // Transfers -> Payments
 public sealed record SubmitPayment(Guid TransferId, string Beneficiary, decimal Amount) : ICorrelatedByTransfer;
 public sealed record CancelPayment(Guid TransferId) : ICorrelatedByTransfer;
@@ -35,6 +38,13 @@ public enum ReservationFailureReason
     InsufficientFunds,
     AccountNotFound,
     ReleasedBeforeReserved, // the release arrived first
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<FundsRefusalReason>))]
+public enum FundsRefusalReason
+{
+    ReleaseOfSettledReservation,
+    SettleWithoutReservation,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<PaymentRejectionReason>))]
@@ -71,6 +81,7 @@ public static partial class MessageQueues
 [JsonSerializable(typeof(FundsReservationFailed))]
 [JsonSerializable(typeof(FundsReleased))]
 [JsonSerializable(typeof(FundsSettled))]
+[JsonSerializable(typeof(FundsCommandRefused))]
 [JsonSerializable(typeof(PaymentAccepted))]
 [JsonSerializable(typeof(PaymentRejected))]
 [JsonSerializable(typeof(PaymentCancelled))]

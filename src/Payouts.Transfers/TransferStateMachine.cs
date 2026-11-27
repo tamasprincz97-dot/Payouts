@@ -30,6 +30,12 @@ public sealed partial class Transfer
             void Enter() => transfer.Enter(now, timeouts);
             void Resend(ICorrelatedByTransfer command)
             {
+                // These steps never fail the transfer: stop and flag instead.
+                if (transfer.StepAttempts >= timeouts.MaxStepAttempts || now - transfer.CreatedAt >= timeouts.MaxResendAge)
+                {
+                    transfer.Flag(TransferAttention.StepExhausted, now);
+                    return;
+                }
                 transfer.Retry(now, timeouts);
                 send(command);
             }

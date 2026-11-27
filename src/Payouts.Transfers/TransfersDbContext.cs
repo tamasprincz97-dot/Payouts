@@ -21,6 +21,9 @@ public sealed class TransfersDbContext(DbContextOptions<TransfersDbContext> opti
         e.Property(t => t.Currency).HasColumnType("character(3)");
         e.Property(t => t.State).HasConversion<string>();
         e.Property(t => t.FailureReason).HasConversion<string>();
+        e.Property(t => t.Attention).HasConversion<string>();
+        // The watchdog scans for overdue timers.
+        e.HasIndex(t => t.TimeoutAt).HasFilter("timeout_at IS NOT NULL");
         // Wolverine bumps Version on every save, so a lost race becomes a retry.
         e.Property(t => t.Version).IsConcurrencyToken();
         e.Ignore(t => t.IsTerminal);

@@ -27,6 +27,12 @@ public enum TransferFailureReason
     PaymentCancelled,
 }
 
+public enum TransferAttention
+{
+    StepExhausted, // out of resends, or past MaxResendAge
+    ParticipantRefused,
+}
+
 /// <summary>Local, durable timeout. Only the one matching the transfer's current sequence applies.</summary>
 public sealed record TransferTimedOut(Guid TransferId, int Sequence, TimeSpan Delay) : TimeoutMessage(Delay), ICorrelatedByTransfer;
 
@@ -40,8 +46,34 @@ public sealed record SagaTimeouts
     [Range(typeof(TimeSpan), "00:00:01", "1.00:00:00")]
     public TimeSpan PaymentsReply { get; init; }
 
+    [Range(1, 100)]
+    public int MaxStepAttempts { get; init; } = 8;
+
+    [Range(typeof(TimeSpan), "00:00:01", "1.00:00:00")]
+    public TimeSpan MaxResendDelay { get; init; } = TimeSpan.FromMinutes(5);
+
+    [Range(typeof(TimeSpan), "00:00:01", "30.00:00:00")]
+    public TimeSpan MaxResendAge { get; init; } = TimeSpan.FromHours(1);
+
+    [Range(typeof(TimeSpan), "00:00:01", "1.00:00:00")]
+    public TimeSpan WatchdogInterval { get; init; } = TimeSpan.FromSeconds(30);
+
+    [Range(typeof(TimeSpan), "00:00:01", "1.00:00:00")]
+    public TimeSpan WatchdogGrace { get; init; } = TimeSpan.FromSeconds(30);
+
     public TimeSpan For(TransferState state) =>
         state is TransferState.SubmittingPayment or TransferState.CancellingPayment ? PaymentsReply : AccountsReply;
+
+    /// <summary>Reply timeout first, then capped exponential backoff. <paramref name="jitter"/> is in [0, 1).</summary>
+    public TimeSpan DelayFor(TransferState state, int attempt, double jitter)
+    {
+        var reply = For(state);
+        if (attempt == 0)
+            return reply;
+        var capped = Math.Min(MaxResendDelay.Ticks, reply.Ticks * Math.Pow(2, Math.Min(attempt, 20)));
+        // Equal jitter, never below the reply timeout.
+        return TimeSpan.FromTicks(Math.Max(reply.Ticks, (long)(capped / 2 * (1 + jitter))));
+    }
 }
 
 /// <summary>
@@ -50,8 +82,6 @@ public sealed record SagaTimeouts
 /// </summary>
 public sealed partial class Transfer : Saga
 {
-    private const int StuckAfterAttempts = 5;
-
     public Guid Id { get; set; }
     public Guid SourceAccountId { get; set; }
     public string Beneficiary { get; set; } = string.Empty;
@@ -65,6 +95,8 @@ public sealed partial class Transfer : Saga
     public int TimeoutSequence { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
+    public TransferAttention? Attention { get; set; }
+    public bool Inconsistent { get; set; }
 
     public bool IsTerminal => State is TransferState.Completed or TransferState.Failed;
 
@@ -90,16 +122,36 @@ public sealed partial class Transfer : Saga
         SourceAccountId == request.SourceAccountId && Beneficiary == request.Beneficiary
         && Amount == request.Amount && Currency == request.Currency;
 
-    public TransferTimedOut CurrentTimeout(SagaTimeouts timeouts) => new(Id, TimeoutSequence, timeouts.For(State));
+    // Only valid right after scheduling, while UpdatedAt is still the moment the timer was armed.
+    public TransferTimedOut CurrentTimeout() => new(Id, TimeoutSequence, TimeoutAt!.Value - UpdatedAt);
 
     /// <summary>Applies a reply or timeout and returns the next command, if any.</summary>
     public ICorrelatedByTransfer? Apply(ICorrelatedByTransfer input, DateTimeOffset now, SagaTimeouts timeouts)
     {
-        if (input.TransferId != Id || input is TransferTimedOut { Sequence: var sequence } && sequence != TimeoutSequence)
+        if (input.TransferId != Id
+            || input is TransferTimedOut { Sequence: var sequence } && (sequence != TimeoutSequence || TimeoutAt is null))
             return null;
 
+        // Only a step waiting for Accounts can be refused; anything else is a late duplicate.
+        if (input is FundsCommandRefused)
+        {
+            if (State is TransferState.SettlingFunds or TransferState.ReleasingFunds)
+            {
+                Inconsistent = true;
+                Flag(TransferAttention.ParticipantRefused, now);
+            }
+            return null;
+        }
+
+        var before = State;
         ICorrelatedByTransfer? command = null;
         new TransferStateMachine(this, now, timeouts, next => command = next).Fire(input);
+        if (State == before && ContradictsCommittedOutcome(input, before))
+        {
+            // Keep the committed path, just record it.
+            Inconsistent = true;
+            UpdatedAt = now;
+        }
         return command;
     }
 
@@ -123,6 +175,9 @@ public sealed partial class Transfer : Saga
     public OutgoingMessages Handle(PaymentRejected reply, Envelope envelope, TimeProvider clock, SagaTimeouts timeouts, ILogger<Transfer> logger) =>
         ApplyReply(reply, envelope, clock, timeouts, logger);
 
+    public OutgoingMessages Handle(FundsCommandRefused reply, Envelope envelope, TimeProvider clock, SagaTimeouts timeouts, ILogger<Transfer> logger) =>
+        ApplyReply(reply, envelope, clock, timeouts, logger);
+
     public OutgoingMessages Handle(PaymentCancelled reply, Envelope envelope, TimeProvider clock, SagaTimeouts timeouts, ILogger<Transfer> logger) =>
         ApplyReply(reply, envelope, clock, timeouts, logger);
 
@@ -130,14 +185,12 @@ public sealed partial class Transfer : Saga
     {
         var before = State;
         var sequence = TimeoutSequence;
+        var attention = Attention;
         var command = Apply(timeout, clock.GetUtcNow(), timeouts);
-        if (TimeoutSequence == sequence)
-        {
+        if (attention is null && Attention is { } reason)
+            LogNeedsAttention(logger, Id, State, reason, "no reply", StepAttempts);
+        else if (TimeoutSequence == sequence)
             LogTimeoutIgnored(logger, Id, timeout.Sequence, State);
-            return [];
-        }
-        if (StepAttempts >= StuckAfterAttempts)
-            LogStuck(logger, Id, State, StepAttempts);
         else
             LogTimeoutFired(logger, Id, before, State, StepAttempts);
         return MessagesAfter(command, sequence, timeouts);
@@ -158,11 +211,14 @@ public sealed partial class Transfer : Saga
         var replyType = reply.GetType().Name;
         var before = State;
         var sequence = TimeoutSequence;
+        var attention = Attention;
         var command = Apply(reply, clock.GetUtcNow(), timeouts);
-        if (before != State)
-            LogApplied(logger, Id, envelope.Id, replyType, before, State, "transition");
-        else if (ContradictsCommittedOutcome(reply, before))
+        if (before == State && ContradictsCommittedOutcome(reply, before))
             LogContradiction(logger, Id, envelope.Id, replyType, before);
+        else if (Attention is { } reason && reason != attention)
+            LogNeedsAttention(logger, Id, State, reason, (reply as FundsCommandRefused)?.Reason.ToString() ?? replyType, StepAttempts);
+        else if (before != State)
+            LogApplied(logger, Id, envelope.Id, replyType, before, State, "transition");
         else
             LogApplied(logger, Id, envelope.Id, replyType, before, State, "ignored");
         return MessagesAfter(command, sequence, timeouts);
@@ -171,10 +227,13 @@ public sealed partial class Transfer : Saga
     private OutgoingMessages MessagesAfter(ICorrelatedByTransfer? command, int previousSequence, SagaTimeouts timeouts)
     {
         var messages = new OutgoingMessages();
-        if (command is not null)
+        // Only pre-pivot commands expire; release, settle and cancel must arrive.
+        if (command is SubmitPayment submit)
+            messages.Add(submit.WithDeliveryOptions(new DeliveryOptions { DeliverWithin = timeouts.PaymentsReply }));
+        else if (command is not null)
             messages.Add(command);
         if (TimeoutSequence != previousSequence)
-            messages.Add(CurrentTimeout(timeouts));
+            messages.Add(CurrentTimeout());
         return messages;
     }
 
@@ -198,6 +257,7 @@ public sealed partial class Transfer : Saga
     // Entering a state starts a fresh step with its own timeout.
     private void Enter(DateTimeOffset now, SagaTimeouts timeouts)
     {
+        Attention = null;
         StepAttempts = 0;
         if (IsTerminal)
         {
@@ -214,9 +274,17 @@ public sealed partial class Transfer : Saga
         ScheduleNextTimeout(now, timeouts);
     }
 
+    // Nothing is resent until the expected reply arrives.
+    private void Flag(TransferAttention reason, DateTimeOffset now)
+    {
+        Attention = reason;
+        TimeoutAt = null;
+        UpdatedAt = now;
+    }
+
     private void ScheduleNextTimeout(DateTimeOffset now, SagaTimeouts timeouts)
     {
-        TimeoutAt = now + timeouts.For(State);
+        TimeoutAt = now + timeouts.DelayFor(State, StepAttempts, Random.Shared.NextDouble());
         UpdatedAt = now;
         TimeoutSequence++;
     }
@@ -227,7 +295,7 @@ public sealed partial class Transfer : Saga
         TransferState previousState, TransferState state, string disposition);
 
     [LoggerMessage(EventId = 1002, Level = LogLevel.Error,
-        Message = "Transfer {TransferId}: {MessageType} {MessageId} contradicts state {State}, ignored")]
+        Message = "Transfer {TransferId}: {MessageType} {MessageId} contradicts state {State}, flagged inconsistent")]
     private static partial void LogContradiction(ILogger logger, Guid transferId, Guid messageId, string messageType, TransferState state);
 
     [LoggerMessage(EventId = 1004, Level = LogLevel.Information,
@@ -235,8 +303,9 @@ public sealed partial class Transfer : Saga
     private static partial void LogTimeoutFired(ILogger logger, Guid transferId, TransferState previousState, TransferState state, int stepAttempts);
 
     [LoggerMessage(EventId = 1005, Level = LogLevel.Error,
-        Message = "Transfer {TransferId}: stuck in {State} after {StepAttempts} resends")]
-    private static partial void LogStuck(ILogger logger, Guid transferId, TransferState state, int stepAttempts);
+        Message = "Transfer {TransferId}: needs attention in {State}: {Attention} ({Cause}) after {StepAttempts} resends")]
+    private static partial void LogNeedsAttention(ILogger logger, Guid transferId, TransferState state, TransferAttention attention,
+        string cause, int stepAttempts);
 
     [LoggerMessage(EventId = 1006, Level = LogLevel.Debug, Message = "Transfer {TransferId}: timeout {Sequence} ignored in {State}")]
     private static partial void LogTimeoutIgnored(ILogger logger, Guid transferId, int sequence, TransferState state);

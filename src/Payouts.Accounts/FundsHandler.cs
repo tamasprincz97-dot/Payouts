@@ -79,7 +79,7 @@ public static partial class FundsHandler
                 reservation.MoveTo(ReservationStatus.Released, now);
                 break;
             case { Status: ReservationStatus.Settled }:
-                throw new InvalidOperationException($"Transfer {command.TransferId}: release of a settled reservation");
+                return new FundsCommandRefused(command.TransferId, FundsRefusalReason.ReleaseOfSettledReservation);
             // Released or Rejected: nothing is held, just acknowledge.
         }
         return new FundsReleased(command.TransferId);
@@ -90,7 +90,7 @@ public static partial class FundsHandler
     {
         var reservation = await FindAsync(db, command.TransferId, ct);
         if (reservation?.Status is not (ReservationStatus.Reserved or ReservationStatus.Settled))
-            throw new InvalidOperationException($"Transfer {command.TransferId}: settlement of a {reservation?.Status.ToString() ?? "missing"} reservation");
+            return new FundsCommandRefused(command.TransferId, FundsRefusalReason.SettleWithoutReservation);
         if (reservation.Status == ReservationStatus.Reserved)
             reservation.MoveTo(ReservationStatus.Settled, now);
         return new FundsSettled(command.TransferId);

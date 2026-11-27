@@ -12,48 +12,64 @@ namespace Payouts.Tests;
 // One container per run, started on first use so TransferTests need no Docker. Each test gets its own database.
 public sealed class PostgresFixture : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder("postgres:17.11-alpine").Build();
-    private readonly Lazy<Task> _started;
-
-    public PostgresFixture() => _started = new(() => _container.StartAsync());
+    // Build() checks for Docker, so it is lazy too.
+    private readonly Lazy<Task<PostgreSqlContainer>> _started = new(async () =>
+    {
+        var container = new PostgreSqlBuilder("postgres:17.11-alpine").Build();
+        await container.StartAsync();
+        return container;
+    });
 
     public ValueTask InitializeAsync() => ValueTask.CompletedTask;
 
-    public ValueTask DisposeAsync() => _container.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        if (_started.IsValueCreated)
+            await (await _started.Value).DisposeAsync();
+    }
 
     public async Task<string> NewDatabaseAsync()
     {
-        await _started.Value;
+        var container = await _started.Value;
         var ct = TestContext.Current.CancellationToken;
         var name = $"t_{Guid.NewGuid():N}";
-        await using var connection = new NpgsqlConnection(_container.GetConnectionString());
+        await using var connection = new NpgsqlConnection(container.GetConnectionString());
         await connection.OpenAsync(ct);
         await using var create = new NpgsqlCommand($"CREATE DATABASE {name}", connection);
         await create.ExecuteNonQueryAsync(ct);
         // No pooling: one idle pool per test database would exhaust max_connections.
-        return new NpgsqlConnectionStringBuilder(_container.GetConnectionString()) { Database = name, Pooling = false }.ConnectionString;
+        return new NpgsqlConnectionStringBuilder(container.GetConnectionString()) { Database = name, Pooling = false }.ConnectionString;
     }
 }
 
 // One broker per run; each test gets its own virtual host.
 public sealed class RabbitFixture : IAsyncLifetime
 {
-    private readonly RabbitMqContainer _broker = new RabbitMqBuilder("rabbitmq:4.4-management-alpine").Build();
-    private readonly Lazy<Task> _started;
+    private readonly Lazy<Task<RabbitMqContainer>> _started = new(async () =>
+    {
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-management-alpine").Build();
+        await broker.StartAsync();
+        return broker;
+    });
+    private RabbitMqContainer? _broker;
 
-    public RabbitFixture() => _started = new(() => _broker.StartAsync());
-
-    public string Host => _broker.Hostname;
-    public int Port => _broker.GetMappedPublicPort(5672);
+    // Valid once NewVirtualHostAsync has run.
+    public string Host => _broker!.Hostname;
+    public int Port => _broker!.GetMappedPublicPort(5672);
     public const string User = "rabbitmq";
     public const string Password = "rabbitmq";
 
     public ValueTask InitializeAsync() => ValueTask.CompletedTask;
-    public ValueTask DisposeAsync() => _broker.DisposeAsync();
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_started.IsValueCreated)
+            await (await _started.Value).DisposeAsync();
+    }
 
     public async Task<string> NewVirtualHostAsync()
     {
-        await _started.Value;
+        _broker = await _started.Value;
         var vhost = $"v_{Guid.NewGuid():N}";
         var ct = TestContext.Current.CancellationToken;
         var add = await _broker.ExecAsync(["rabbitmqctl", "add_vhost", vhost], ct);

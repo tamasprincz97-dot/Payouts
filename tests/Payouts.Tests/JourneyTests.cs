@@ -8,6 +8,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Payouts.Accounts;
+using Payouts.Contracts;
 using Payouts.Messaging;
 using Payouts.Payments;
 using Payouts.Transfers;
@@ -23,7 +24,7 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
     [Fact]
     public async Task Approved_transfer_completes()
     {
-        var (transfers, accountsDb, apps) = await StartAsync();
+        var (transfers, accountsDb, _, apps) = await StartAsync();
         await using var _ = apps;
 
         var transfer = await RunTransferAsync(transfers, AccountsDbContext.RichAccount, "DEMOAPPROVE");
@@ -36,7 +37,7 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
     [Fact]
     public async Task Rejected_transfer_releases_the_funds()
     {
-        var (transfers, accountsDb, apps) = await StartAsync();
+        var (transfers, accountsDb, _, apps) = await StartAsync();
         await using var _ = apps;
 
         var transfer = await RunTransferAsync(transfers, AccountsDbContext.PoorAccount, "DEMOREJECT");
@@ -48,7 +49,7 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
     [Fact]
     public async Task Unanswered_payment_is_cancelled_and_releases_the_funds()
     {
-        var (transfers, accountsDb, apps) = await StartAsync();
+        var (transfers, accountsDb, _, apps) = await StartAsync();
         await using var _ = apps;
 
         var transfer = await RunTransferAsync(transfers, AccountsDbContext.PoorAccount, "DEMOTIMEOUT");
@@ -60,7 +61,7 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
     [Fact]
     public async Task Invalid_requests_are_rejected_without_side_effects()
     {
-        var (transfers, accountsDb, apps) = await StartAsync();
+        var (transfers, accountsDb, _, apps) = await StartAsync();
         await using var _ = apps;
 
         object[] requests =
@@ -78,7 +79,7 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
     [Fact]
     public async Task Concurrent_posts_with_one_id_create_one_transfer()
     {
-        var (transfers, accountsDb, apps) = await StartAsync();
+        var (transfers, accountsDb, _, apps) = await StartAsync();
         await using var _ = apps;
 
         var id = Guid.NewGuid();
@@ -93,7 +94,64 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         Assert.All(statuses, s => Assert.Contains(s, new[] { HttpStatusCode.Accepted, HttpStatusCode.OK, HttpStatusCode.Conflict }));
         await Wait.UntilAsync(async () =>
             (await transfers.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct))!.Outcome != "Pending", $"transfer {id}");
+        Assert.Equal("Completed", (await transfers.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct))!.Outcome);
         Assert.Contains(await AvailableAsync(accountsDb, AccountsDbContext.RichAccount), new[] { 975m, 970m });
+    }
+
+    [Fact]
+    public async Task Lost_timeout_is_fired_by_the_watchdog()
+    {
+        var (transfers, _, transfersDb, apps) = await StartAsync();
+        await using var _ = apps;
+
+        // Inserted without the outbox: no ReserveFunds and no scheduled timeout, as if both were lost.
+        var (transfer, _) = Transfer.Create(NewRequest(), DateTimeOffset.UtcNow.AddMinutes(-2), TestTimeouts);
+        await InsertAsync(transfersDb, transfer);
+
+        var view = await WaitForOutcomeAsync(transfers, transfer.Id);
+
+        Assert.Equal(("Failed", "ReservationTimedOut"), (view.Outcome, view.FailureReason));
+    }
+
+    [Fact]
+    public async Task Refused_settlement_needs_attention()
+    {
+        var (transfers, _, transfersDb, apps) = await StartAsync();
+        await using var _ = apps;
+
+        // A settling transfer whose reservation Accounts never stored.
+        var past = DateTimeOffset.UtcNow.AddMinutes(-2);
+        var (transfer, _) = Transfer.Create(NewRequest(), past, TestTimeouts);
+        transfer.Apply(new FundsReserved(transfer.Id), past, TestTimeouts);
+        transfer.Apply(new PaymentAccepted(transfer.Id, "SIM-1"), past, TestTimeouts);
+        await InsertAsync(transfersDb, transfer);
+
+        var view = await WaitForOutcomeAsync(transfers, transfer.Id);
+
+        Assert.Equal(("NeedsAttention", "ParticipantRefused", true), (view.Outcome, view.Attention, view.Inconsistent));
+    }
+
+    private static readonly SagaTimeouts TestTimeouts = new() { AccountsReply = TimeSpan.FromMinutes(1), PaymentsReply = TimeSpan.FromSeconds(3) };
+
+    private static CreateTransferRequest NewRequest() =>
+        new(Guid.NewGuid(), AccountsDbContext.RichAccount, "DEMOAPPROVE", 25m, "EUR");
+
+    private static async Task InsertAsync(string connectionString, Transfer transfer)
+    {
+        await using var db = new TransfersDbContext(new DbContextOptionsBuilder<TransfersDbContext>().UseNpgsql(connectionString).Options);
+        db.Transfers.Add(transfer);
+        await db.SaveChangesAsync(Ct);
+    }
+
+    private static async Task<TransferView> WaitForOutcomeAsync(HttpClient client, Guid id)
+    {
+        TransferView? view = null;
+        await Wait.UntilAsync(async () =>
+        {
+            view = await client.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct);
+            return view!.Outcome != "Pending";
+        }, $"transfer {id}");
+        return view!;
     }
 
     private static async Task<TransferView> RunTransferAsync(HttpClient client, Guid accountId, string beneficiary)
@@ -102,17 +160,10 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         var created = await client.PostAsJsonAsync("/transfers",
             new { id, sourceAccountId = accountId, beneficiary, amount = 25.00m, currency = "EUR" }, Ct);
         Assert.Equal(HttpStatusCode.Accepted, created.StatusCode);
-
-        TransferView? view = null;
-        await Wait.UntilAsync(async () =>
-        {
-            view = await client.GetFromJsonAsync<TransferView>(created.Headers.Location, Ct);
-            return view!.Outcome != "Pending";
-        }, $"transfer {id}");
-        return view!;
+        return await WaitForOutcomeAsync(client, id);
     }
 
-    private async Task<(HttpClient Transfers, string AccountsDb, Hosts Apps)> StartAsync()
+    private async Task<(HttpClient Transfers, string AccountsDb, string TransfersDb, Hosts Apps)> StartAsync()
     {
         var vhost = await rabbit.NewVirtualHostAsync();
         var accountsDb = await postgres.NewDatabaseAsync();
@@ -126,8 +177,11 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         var transfers = TransfersApp.Build([], b =>
         {
             Configure(b, transfersDb, vhost);
-            b.Configuration["SagaTimeouts:AccountsReply"] = "00:00:10";
+            // A cold start (codegen on three hosts, fresh vhost) can take longer than 10 s to reserve.
+            b.Configuration["SagaTimeouts:AccountsReply"] = "00:01:00";
             b.Configuration["SagaTimeouts:PaymentsReply"] = "00:00:03";
+            b.Configuration["SagaTimeouts:WatchdogInterval"] = "00:00:01";
+            b.Configuration["SagaTimeouts:WatchdogGrace"] = "00:00:01";
         });
         await transfers.EnsureServiceSchemaAsync<TransfersDbContext>(Ct);
 
@@ -136,7 +190,7 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
             await app.StartAsync(Ct);
 
         var address = transfers.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
-        return (new HttpClient { BaseAddress = new Uri(address) }, accountsDb, hosts);
+        return (new HttpClient { BaseAddress = new Uri(address) }, accountsDb, transfersDb, hosts);
     }
 
     private void Configure(WebApplicationBuilder builder, string connectionString, string vhost)

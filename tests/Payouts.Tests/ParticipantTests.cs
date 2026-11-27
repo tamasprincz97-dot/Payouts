@@ -72,6 +72,41 @@ public sealed class ParticipantTests(PostgresFixture postgres)
         Assert.Equal(cancel, lateSubmit);
     }
 
+    [Fact]
+    public async Task Settle_without_reservation_is_refused()
+    {
+        await using var db = await AccountsAsync();
+        var transferId = Guid.NewGuid();
+
+        var reply = await FundsHandler.SettleAsync(db, new SettleFunds(transferId), Now, Ct);
+        await db.SaveChangesAsync(Ct);
+
+        Assert.Equal(new FundsCommandRefused(transferId, FundsRefusalReason.SettleWithoutReservation), reply);
+        Assert.False(await db.Reservations.AnyAsync(r => r.TransferId == transferId, Ct));
+    }
+
+    [Fact]
+    public async Task Release_after_settle_is_refused()
+    {
+        await using var db = await AccountsAsync();
+        var transferId = Guid.NewGuid();
+        await FundsHandler.ReserveAsync(db, new ReserveFunds(transferId, AccountsDbContext.RichAccount, 100m), Now, Ct);
+        await db.SaveChangesAsync(Ct);
+        await FundsHandler.SettleAsync(db, new SettleFunds(transferId), Now, Ct);
+        await db.SaveChangesAsync(Ct);
+
+        for (var i = 0; i < 2; i++)
+        {
+            var reply = await FundsHandler.ReleaseAsync(db, new ReleaseFunds(transferId), Now, Ct);
+            await db.SaveChangesAsync(Ct);
+            Assert.Equal(new FundsCommandRefused(transferId, FundsRefusalReason.ReleaseOfSettledReservation), reply);
+        }
+
+        Assert.Equal(900m, await AvailableAsync(db, AccountsDbContext.RichAccount));
+        Assert.Equal(ReservationStatus.Settled,
+            await db.Reservations.AsNoTracking().Where(r => r.TransferId == transferId).Select(r => r.Status).SingleAsync(Ct));
+    }
+
     private async Task<AccountsDbContext> AccountsAsync()
     {
         var db = new AccountsDbContext(new DbContextOptionsBuilder<AccountsDbContext>()
