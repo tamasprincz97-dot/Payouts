@@ -84,10 +84,11 @@ public static class Wait
 {
     public static async Task UntilAsync(Func<Task<bool>> condition, string operation, TimeSpan? timeout = null)
     {
+        // Generous default: a cold start on a busy machine has taken longer than 30 s.
         var start = Stopwatch.StartNew();
         while (!await condition())
         {
-            if (start.Elapsed >= (timeout ?? TimeSpan.FromSeconds(30)))
+            if (start.Elapsed >= (timeout ?? TimeSpan.FromMinutes(2)))
                 throw new TimeoutException($"Timed out waiting for {operation}.");
             await Task.Delay(50, TestContext.Current.CancellationToken);
         }

@@ -28,7 +28,7 @@ public sealed partial class Transfer
             machine.OnUnhandledTrigger((_, _) => { });
 
             void Enter() => transfer.Enter(now, timeouts);
-            void Resend(ICorrelatedByTransfer command)
+            void Resend(Func<ICorrelatedByTransfer> command)
             {
                 // These steps never fail the transfer: stop and flag instead.
                 if (transfer.StepAttempts >= timeouts.MaxStepAttempts || now - transfer.CreatedAt >= timeouts.MaxResendAge)
@@ -37,7 +37,7 @@ public sealed partial class Transfer
                     return;
                 }
                 transfer.Retry(now, timeouts);
-                send(command);
+                send(command());
             }
 
             machine.Configure(TransferState.ReservingFunds)
@@ -61,23 +61,23 @@ public sealed partial class Transfer
                 .Permit(Trigger.PaymentAccepted, TransferState.SettlingFunds)
                 .Permit(Trigger.PaymentRejected, TransferState.ReleasingFunds)
                 .Permit(Trigger.PaymentCancelled, TransferState.ReleasingFunds)
-                .InternalTransition(Trigger.TimedOut, () => Resend(new CancelPayment(transfer.Id)));
+                .InternalTransition(Trigger.TimedOut, () => Resend(() => new CancelPayment(transfer.Id)));
 
             machine.Configure(TransferState.SettlingFunds)
                 .OnEntryFrom(paymentAccepted, reference => transfer.BankReference = reference)
                 .OnEntry(Enter)
-                .OnEntry(() => send(new SettleFunds(transfer.Id)))
+                .OnEntry(() => send(new SettleFunds(transfer.Id, transfer.TimeoutSequence)))
                 .Permit(Trigger.FundsSettled, TransferState.Completed)
-                .InternalTransition(Trigger.TimedOut, () => Resend(new SettleFunds(transfer.Id)));
+                .InternalTransition(Trigger.TimedOut, () => Resend(() => new SettleFunds(transfer.Id, transfer.TimeoutSequence)));
 
             machine.Configure(TransferState.ReleasingFunds)
                 .OnEntryFrom(Trigger.TimedOut, () => transfer.FailureReason = TransferFailureReason.ReservationTimedOut)
                 .OnEntryFrom(paymentRejected, reason => transfer.FailureReason = reason)
                 .OnEntryFrom(Trigger.PaymentCancelled, () => transfer.FailureReason = TransferFailureReason.PaymentCancelled)
                 .OnEntry(Enter)
-                .OnEntry(() => send(new ReleaseFunds(transfer.Id)))
+                .OnEntry(() => send(new ReleaseFunds(transfer.Id, transfer.TimeoutSequence)))
                 .Permit(Trigger.FundsReleased, TransferState.Failed)
-                .InternalTransition(Trigger.TimedOut, () => Resend(new ReleaseFunds(transfer.Id)));
+                .InternalTransition(Trigger.TimedOut, () => Resend(() => new ReleaseFunds(transfer.Id, transfer.TimeoutSequence)));
 
             machine.Configure(TransferState.Completed)
                 .OnEntry(() => transfer.FailureReason = null)

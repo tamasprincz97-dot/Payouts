@@ -12,7 +12,7 @@ RUN --mount=type=cache,id=nuget,target=/root/.nuget/packages,sharing=locked     
 
 COPY src/Payouts.Shared/ src/Payouts.Shared/
 COPY src/Payouts.Transfers/ src/Payouts.Transfers/
-RUN --mount=type=cache,id=nuget,target=/root/.nuget/packages,sharing=locked     dotnet publish src/Payouts.Transfers/Payouts.Transfers.csproj -c Release --os linux-musl -a $TARGETARCH --no-restore -p:UseAppHost=false -o /app
+RUN --mount=type=cache,id=nuget,target=/root/.nuget/packages,sharing=locked     dotnet publish src/Payouts.Transfers/Payouts.Transfers.csproj -c Release --os linux-musl -a $TARGETARCH -p:UseAppHost=false -o /app
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine
 WORKDIR /app

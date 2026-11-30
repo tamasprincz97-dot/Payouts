@@ -79,7 +79,7 @@ public static partial class FundsHandler
                 reservation.MoveTo(ReservationStatus.Released, now);
                 break;
             case { Status: ReservationStatus.Settled }:
-                return new FundsCommandRefused(command.TransferId, FundsRefusalReason.ReleaseOfSettledReservation);
+                return new FundsCommandRefused(command.TransferId, FundsRefusalReason.ReleaseOfSettledReservation, command.CommandSequence);
             // Released or Rejected: nothing is held, just acknowledge.
         }
         return new FundsReleased(command.TransferId);
@@ -90,7 +90,7 @@ public static partial class FundsHandler
     {
         var reservation = await FindAsync(db, command.TransferId, ct);
         if (reservation?.Status is not (ReservationStatus.Reserved or ReservationStatus.Settled))
-            return new FundsCommandRefused(command.TransferId, FundsRefusalReason.SettleWithoutReservation);
+            return new FundsCommandRefused(command.TransferId, FundsRefusalReason.SettleWithoutReservation, command.CommandSequence);
         if (reservation.Status == ReservationStatus.Reserved)
             reservation.MoveTo(ReservationStatus.Settled, now);
         return new FundsSettled(command.TransferId);

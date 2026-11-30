@@ -11,8 +11,8 @@ public interface ICorrelatedByTransfer
 
 // Transfers -> Accounts
 public sealed record ReserveFunds(Guid TransferId, Guid AccountId, decimal Amount) : ICorrelatedByTransfer;
-public sealed record ReleaseFunds(Guid TransferId) : ICorrelatedByTransfer;
-public sealed record SettleFunds(Guid TransferId) : ICorrelatedByTransfer;
+public sealed record ReleaseFunds(Guid TransferId, int? CommandSequence = null) : ICorrelatedByTransfer;
+public sealed record SettleFunds(Guid TransferId, int? CommandSequence = null) : ICorrelatedByTransfer;
 
 // Accounts -> Transfers
 public sealed record FundsReserved(Guid TransferId) : ICorrelatedByTransfer;
@@ -20,8 +20,8 @@ public sealed record FundsReservationFailed(Guid TransferId, ReservationFailureR
 public sealed record FundsReleased(Guid TransferId) : ICorrelatedByTransfer;
 public sealed record FundsSettled(Guid TransferId) : ICorrelatedByTransfer;
 
-// Accounts already stored the opposite outcome. Not retried: the saga stops and flags the transfer.
-public sealed record FundsCommandRefused(Guid TransferId, FundsRefusalReason Reason) : ICorrelatedByTransfer;
+// Accounts already stored the opposite outcome. The command sequence identifies the attempt it refused.
+public sealed record FundsCommandRefused(Guid TransferId, FundsRefusalReason Reason, int? CommandSequence = null) : ICorrelatedByTransfer;
 
 // Transfers -> Payments
 public sealed record SubmitPayment(Guid TransferId, string Beneficiary, decimal Amount) : ICorrelatedByTransfer;
@@ -31,6 +31,10 @@ public sealed record CancelPayment(Guid TransferId) : ICorrelatedByTransfer;
 public sealed record PaymentAccepted(Guid TransferId, string BankReference) : ICorrelatedByTransfer;
 public sealed record PaymentRejected(Guid TransferId, PaymentRejectionReason Reason) : ICorrelatedByTransfer;
 public sealed record PaymentCancelled(Guid TransferId) : ICorrelatedByTransfer;
+
+// Transfers -> operations: a transfer needs attention or first turns inconsistent.
+// One event per change: a refusal sets both flags and is reported once, with Flag = ParticipantRefused.
+public sealed record TransferFlagged(Guid TransferId, string Flag, string State, string Cause) : ICorrelatedByTransfer;
 
 [JsonConverter(typeof(JsonStringEnumConverter<ReservationFailureReason>))]
 public enum ReservationFailureReason
@@ -85,4 +89,5 @@ public static partial class MessageQueues
 [JsonSerializable(typeof(PaymentAccepted))]
 [JsonSerializable(typeof(PaymentRejected))]
 [JsonSerializable(typeof(PaymentCancelled))]
+[JsonSerializable(typeof(TransferFlagged))]
 public sealed partial class ContractsJsonContext : JsonSerializerContext;
