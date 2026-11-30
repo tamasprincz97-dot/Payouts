@@ -51,6 +51,8 @@ public sealed partial class Transfer
                 .OnEntry(() => send(new SubmitPayment(transfer.Id, transfer.Beneficiary, transfer.Amount)))
                 .Permit(Trigger.PaymentAccepted, TransferState.SettlingFunds)
                 .Permit(Trigger.PaymentRejected, TransferState.ReleasingFunds)
+                // A provider can cancel a payment nobody asked it to cancel.
+                .Permit(Trigger.PaymentCancelled, TransferState.ReleasingFunds)
                 // Pivot: never release funds before Payments has committed a rejection or cancellation.
                 .Permit(Trigger.TimedOut, TransferState.CancellingPayment);
 

@@ -72,8 +72,8 @@ services:
     environment:
       <<: *app-environment
       ConnectionStrings__ServiceDb: Host=transfers-db;Database=saga;Username=saga_demo;Password=saga_demo_local
-      SagaTimeouts__AccountsReply: "00:00:10"
-      SagaTimeouts__PaymentsReply: "00:00:15"
+      SagaTimeouts__AccountsReply: "${SAGA_W_ACCOUNTS_REPLY:-00:01:00}"
+      SagaTimeouts__PaymentsReply: "${SAGA_W_PAYMENTS_REPLY:-00:00:30}"
     ports:
       - "127.0.0.1:${SAGA_W_TRANSFERS_PORT:-5180}:8080"
 

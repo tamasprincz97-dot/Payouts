@@ -5,7 +5,7 @@ namespace Payouts.Transfers;
 
 /// <summary>
 /// When the watchdog may fire a transfer's current timeout again. A new sequence is new work and is due at once.
-/// Kept in memory: after a restart every overdue timeout is simply fired once more.
+/// Kept in memory, so after a restart every overdue timeout is fired once more.
 /// </summary>
 public sealed class WatchdogFires(SagaTimeouts timeouts)
 {
@@ -44,11 +44,15 @@ public sealed partial class TimeoutWatchdog(IServiceScopeFactory scopes, TimePro
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(timeouts.WatchdogInterval, clock);
-        while (await timer.WaitForNextTickAsync(ct))
+        try
         {
-            try { await SweepAsync(ct); }
-            catch (Exception e) when (!ct.IsCancellationRequested) { LogSweepFailed(logger, e); }
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try { await SweepAsync(ct); }
+                catch (Exception e) when (!ct.IsCancellationRequested) { LogSweepFailed(logger, e); }
+            }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
     private async Task SweepAsync(CancellationToken ct)
@@ -62,8 +66,7 @@ public sealed partial class TimeoutWatchdog(IServiceScopeFactory scopes, TimePro
         fires.Forget(now);
         var count = 0;
         (DateTimeOffset? at, Guid id) = (DateTimeOffset.MinValue, Guid.Empty);
-        // Pages past timeouts that are backing off, so a batch of stuck ones can't keep newer ones waiting.
-        // Each page starts after the last row read, not at an offset: rows handled meanwhile can't make it skip one.
+        // Keyset paging keeps a batch in backoff from blocking later timeouts.
         while (count < BatchSize)
         {
             // Null TimeoutAt means no armed timer, so this matches the filtered index.

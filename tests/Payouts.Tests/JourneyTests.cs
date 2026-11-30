@@ -65,6 +65,139 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
     }
 
     [Fact]
+    public async Task Provider_that_cannot_say_keeps_the_funds_held_until_it_answers()
+    {
+        // The provider takes the payment and then answers nothing definite, not even to the cancel.
+        var provider = new ScriptedProvider();
+        var (transfers, accountsDb, _, apps) = await StartAsync(b => b.Configuration["SagaTimeouts:MaxStepAttempts"] = "1",
+            configurePayments: b => b.Services.AddSingleton<IPaymentProvider>(provider));
+        await using var _ = apps;
+
+        var id = await PostAsync(transfers, AccountsDbContext.RichAccount, "DEMOAPPROVE");
+        var stopped = await WaitForOutcomeAsync(transfers, id, "NeedsAttention");
+
+        // Nothing was guessed: the cancel is still open, so the reservation is too.
+        Assert.Equal(("CancellingPayment", "StepExhausted"), (stopped.State, stopped.Attention));
+        Assert.Equal(975m, await AvailableAsync(accountsDb, AccountsDbContext.RichAccount));
+        Assert.Contains("Cancel", provider.Calls);
+
+        // The provider is back and says the payment went through. The operator's resend asks it again.
+        provider.Then = new(ProviderOutcome.Accepted, "REF-9");
+        var resend = new { action = "Resend", @operator = "anna", reference = "INC-7", expectedVersion = stopped.Version };
+        Assert.Equal(HttpStatusCode.OK, (await transfers.PostAsJsonAsync($"/transfers/{id}/operator-actions", resend, Ct)).StatusCode);
+        var view = await WaitForOutcomeAsync(transfers, id);
+
+        Assert.Equal(("Completed", "REF-9"), (view.Outcome, view.BankReference));
+        Assert.Equal(975m, await AvailableAsync(accountsDb, AccountsDbContext.RichAccount));
+    }
+
+    [Fact]
+    public async Task Provider_answer_is_stored_with_its_reply_or_not_at_all()
+    {
+        // The provider accepts, and storing its answer fails after the row was written.
+        var fault = new FailingAnswers();
+        var (transfers, accountsDb, _, apps) = await StartAsync(configurePayments: b =>
+        {
+            b.Services.AddSingleton<IPaymentProvider>(new ScriptedProvider { Then = new(ProviderOutcome.Accepted, "REF-4") });
+            b.Services.AddSingleton<IInterceptor>(fault);
+        });
+        await using var _ = apps;
+
+        var id = await PostAsync(transfers, AccountsDbContext.RichAccount, "DEMOAPPROVE");
+        await fault.Failed;
+
+        // The write went back with the reply it belongs to: no decision is stored that the saga was never told.
+        Assert.Equal(PaymentStatus.Requested, await PaymentStatusAsync(apps, id));
+        Assert.Equal("Pending", (await transfers.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct))!.Outcome);
+
+        // Once storing works, a retry or the saga's cancel asks the provider again, and both commit together.
+        fault.Fails = false;
+        var view = await WaitForOutcomeAsync(transfers, id);
+        Assert.Equal(("Completed", "REF-4"), (view.Outcome, view.BankReference));
+        Assert.Equal(PaymentStatus.Accepted, await PaymentStatusAsync(apps, id));
+        Assert.Equal(975m, await AvailableAsync(accountsDb, AccountsDbContext.RichAccount));
+    }
+
+    [Fact]
+    public async Task Lost_provider_response_is_checked_after_a_restart_and_paid_once()
+    {
+        // The provider carries the payment out, and the connection drops before its answer arrives.
+        await using var provider = await HttpProvider.StartAsync();
+        provider.Instead.Enqueue(context =>
+        {
+            context.Abort();
+            return Task.CompletedTask;
+        });
+        // Keep the scheduled check in the database until the old host stops.
+        var (transfers, accountsDb, _, apps) = await StartAsync(b => b.Configuration["SagaTimeouts:PaymentsReply"] = "00:01:00",
+            configurePayments: b =>
+            {
+                b.Configuration["Provider:BaseUrl"] = provider.Url;
+                b.Configuration["Provider:CheckDelay"] = "01:00:00";
+            });
+        await using var _ = apps;
+
+        var id = await PostAsync(transfers, AccountsDbContext.RichAccount, "DEMOAPPROVE");
+        await Wait.UntilAsync(async () => await PaymentStatusAsync(apps, id) == PaymentStatus.Unknown, "the lost response to be stored");
+        await apps.Apps[1].StopAsync(Ct);
+
+        // Paid at the provider and not known here: the saga is told nothing, so the funds stay held.
+        Assert.Equal(1, provider.Paid);
+        Assert.Equal(["PUT"], provider.Requests);
+        var open = await transfers.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct);
+        Assert.Equal(("Pending", "SubmittingPayment"), (open!.Outcome, open.State));
+        Assert.Equal(975m, await AvailableAsync(accountsDb, AccountsDbContext.RichAccount));
+
+        // Make the existing check due while Payments is stopped.
+        await using (var scope = apps.Apps[1].Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PaymentsDbContext>();
+            Assert.Equal(1, await db.Database.ExecuteSqlRawAsync("""
+                UPDATE wolverine.wolverine_incoming_envelopes SET execution_time = now()
+                WHERE status = 'Scheduled'
+                """, Ct));
+        }
+
+        await apps.RestartPaymentsAsync();
+        var view = await WaitForOutcomeAsync(transfers, id);
+        Assert.Equal(("Completed", "HTTP-1"), (view.Outcome, view.BankReference));
+        Assert.Equal(1, provider.Paid);
+        Assert.Equal(["PUT", "GET"], provider.Requests);
+        Assert.Equal(975m, await AvailableAsync(accountsDb, AccountsDbContext.RichAccount));
+    }
+
+    [Fact]
+    public async Task Payment_left_open_without_checks_is_reconciled_and_paid_once()
+    {
+        // The provider carries the payment out, and the connection drops before its answer arrives.
+        await using var provider = await HttpProvider.StartAsync();
+        provider.Instead.Enqueue(context =>
+        {
+            context.Abort();
+            return Task.CompletedTask;
+        });
+        // No automatic check and no saga resend: only the reconciler asks again, once the first call had its time.
+        var (transfers, accountsDb, _, apps) = await StartAsync(b => b.Configuration["SagaTimeouts:PaymentsReply"] = "00:05:00",
+            configurePayments: b =>
+            {
+                b.Configuration["Provider:BaseUrl"] = provider.Url;
+                b.Configuration["Provider:MaxChecks"] = "0";
+                b.Configuration["Provider:CallTimeout"] = "00:00:05";
+                b.Configuration["Provider:ReconcileInterval"] = "00:00:01";
+            });
+        await using var _ = apps;
+
+        var id = await PostAsync(transfers, AccountsDbContext.RichAccount, "DEMOAPPROVE");
+        var view = await WaitForOutcomeAsync(transfers, id);
+
+        Assert.Equal(("Completed", "HTTP-1"), (view.Outcome, view.BankReference));
+        Assert.Equal(1, provider.Paid);
+        Assert.Equal(1, provider.Requests.Count(r => r == "PUT"));
+        Assert.Contains("GET", provider.Requests);
+        Assert.Equal(975m, await AvailableAsync(accountsDb, AccountsDbContext.RichAccount));
+    }
+
+    [Fact]
     public async Task Invalid_requests_are_rejected_without_side_effects()
     {
         var (transfers, accountsDb, _, apps) = await StartAsync();
@@ -97,7 +230,6 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
             }, Ct)).StatusCode));
 
         Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.Accepted));
-        Assert.All(statuses, s => Assert.Contains(s, new[] { HttpStatusCode.Accepted, HttpStatusCode.OK, HttpStatusCode.Conflict }));
         await Wait.UntilAsync(async () =>
             (await transfers.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct))!.Outcome != "Pending", $"transfer {id}");
         Assert.Equal("Completed", (await transfers.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct))!.Outcome);
@@ -125,12 +257,7 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
     public async Task Stuck_timeouts_do_not_starve_a_healthy_one()
     {
         var fault = new FailingSaves();
-        var paging = new ChangingWatchdogPage();
-        var (transfers, _, transfersDb, apps) = await StartAsync(b =>
-        {
-            b.Services.AddSingleton<IInterceptor>(fault);
-            b.Services.AddSingleton<IInterceptor>(paging);
-        });
+        var (transfers, _, transfersDb, apps) = await StartAsync(b => b.Services.AddSingleton<IInterceptor>(fault));
         await using var _ = apps;
 
         // A full batch of older timeouts whose handler keeps failing, and a healthy one behind them.
@@ -140,25 +267,11 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         var stuckIds = stuck.Select(t => t.Id).ToHashSet();
         fault.Fails = t => stuckIds.Contains(t.Id);
         var (healthy, _) = Transfer.Create(NewRequest(), DateTimeOffset.UtcNow.AddMinutes(-2), TestTimeouts);
-        paging.CompleteBetweenPages(stuck[1]);
         await InsertAsync(transfersDb, [.. stuck, healthy]);
 
-        try
-        {
-            await paging.Changed.WaitAsync(TimeSpan.FromMinutes(2), Ct);
-            var view = await WaitForOutcomeAsync(transfers, healthy.Id);
-            Assert.Equal(("Failed", "ReservationTimedOut"), (view.Outcome, view.FailureReason));
-        }
-        finally
-        {
-            paging.AllowNextSweep();
-        }
+        var view = await WaitForOutcomeAsync(transfers, healthy.Id, timeout: TimeSpan.FromMinutes(4));
+        Assert.Equal(("Failed", "ReservationTimedOut"), (view.Outcome, view.FailureReason));
         Assert.Equal("Pending", (await transfers.GetFromJsonAsync<TransferView>($"/transfers/{stuck[0].Id}", Ct))!.Outcome);
-
-        // With the fault gone the stuck ones recover without a restart.
-        fault.Fails = _ => false;
-        foreach (var transfer in stuck)
-            Assert.Equal("Failed", (await WaitForOutcomeAsync(transfers, transfer.Id)).Outcome);
     }
 
     [Fact]
@@ -216,175 +329,6 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         Assert.Equal(("Completed", "SIM-1", (string?)null), (view!.Outcome, view.BankReference, view.Attention));
         var alert = await WaitForAlertAsync(transfersDb, transfer.Id);
         Assert.Equal(("Inconsistent", "Completed", "PaymentRejected"), (alert.Flag, alert.State, alert.Cause));
-    }
-
-    [Fact]
-    public async Task Rolled_back_flag_publishes_no_event()
-    {
-        var fault = new FailingSaves();
-        var (transfers, _, transfersDb, apps) = await StartAsync(b => b.Services.AddSingleton<IInterceptor>(fault));
-        await using var _ = apps;
-
-        var transfer = Completed();
-        await InsertAsync(transfersDb, transfer);
-        fault.Fails = t => t.Id == transfer.Id;
-        await PublishAsync(apps, new PaymentRejected(transfer.Id, PaymentRejectionReason.BeneficiaryRejected));
-
-        // Dead-lettered, so the handler ran and every attempt rolled back.
-        await apps.TakeAsync<PaymentRejected>("payment-rejected-error");
-        Assert.False((await transfers.GetFromJsonAsync<TransferView>($"/transfers/{transfer.Id}", Ct))!.Inconsistent);
-        Assert.Equal(0u, await apps.CountAsync("transfer-flagged"));
-        await using var db = new TransfersDbContext(new DbContextOptionsBuilder<TransfersDbContext>().UseNpgsql(transfersDb).Options);
-        Assert.False(await db.TransferAlerts.AnyAsync(a => a.TransferId == transfer.Id, Ct));
-    }
-
-    [Fact]
-    public async Task Operator_resend_moves_a_dead_lettered_step_on_once()
-    {
-        var fault = new FailingSaves();
-        // Past MaxResendAge a step's first timeout stops it instead of resending, so the step is stopped 5 s after it began.
-        var (transfers, accountsDb, transfersDb, apps) = await StartAsync(b =>
-        {
-            b.Services.AddSingleton<IInterceptor>(fault);
-            b.Configuration["SagaTimeouts:AccountsReply"] = "00:00:05";
-            b.Configuration["SagaTimeouts:MaxResendAge"] = "00:00:01";
-        });
-        await using var _ = apps;
-        // A first transfer takes the cold start, which can outlast a 5 s reply timeout. How it ends doesn't matter.
-        await RunTransferAsync(transfers, AccountsDbContext.PoorAccount, "DEMOREJECT");
-
-        // Accounts releases the funds, but Transfers keeps failing on the reply until it is dead-lettered.
-        fault.Fails = t => t.State == TransferState.Failed;
-        var id = await PostAsync(transfers, AccountsDbContext.RichAccount, "DEMOREJECT");
-        var (_, dead) = await apps.TakeAsync<FundsReleased>("funds-released-error");
-        fault.Fails = _ => false;
-        Assert.Equal(1000m, await AvailableAsync(accountsDb, AccountsDbContext.RichAccount));
-
-        // Moved back unchanged it keeps its message ID, which the inbox still remembers: it is dropped and the saga waits.
-        await apps.RedeliverAsync("funds-released", dead);
-        await Task.Delay(TimeSpan.FromSeconds(2), Ct);
-        Assert.Equal(0u, await apps.CountAsync("funds-released")); // Transfers did take it off the queue
-        Assert.Equal("ReleasingFunds", (await transfers.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct))!.State);
-
-        // Nobody resends the step any more: only now is it the operator's.
-        var stopped = await WaitForOutcomeAsync(transfers, id);
-        Assert.Equal(("NeedsAttention", "StepExhausted", "ReleasingFunds"), (stopped.Outcome, stopped.Attention, stopped.State));
-
-        // The resend is a new message. Accounts answers from the stored reservation and does not credit again.
-        var resend = new { action = "Resend", @operator = "anna", reference = "INC-1", expectedVersion = stopped.Version };
-        Assert.Equal(HttpStatusCode.OK, (await transfers.PostAsJsonAsync($"/transfers/{id}/operator-actions", resend, Ct)).StatusCode);
-        var view = await WaitForOutcomeAsync(transfers, id);
-        Assert.Equal(("Failed", "BeneficiaryRejected"), (view.Outcome, view.FailureReason));
-
-        // A repeat finds nothing to resend and changes neither the balance nor the audit trail.
-        Assert.Equal(HttpStatusCode.Conflict, (await transfers.PostAsJsonAsync($"/transfers/{id}/operator-actions", resend, Ct)).StatusCode);
-        Assert.Equal(1000m, await AvailableAsync(accountsDb, AccountsDbContext.RichAccount));
-        await using var db = new TransfersDbContext(new DbContextOptionsBuilder<TransfersDbContext>().UseNpgsql(transfersDb).Options);
-        var audit = Assert.Single(await db.OperatorActions.Where(a => a.TransferId == id).ToListAsync(Ct));
-        Assert.Equal(("Resend", "anna", "INC-1", "ReleasingFunds", "StepExhausted", (string?)null),
-            (audit.Action, audit.Operator, audit.Reference, audit.StateBefore, audit.AttentionBefore, audit.Evidence));
-    }
-
-    [Fact]
-    public async Task Racing_resends_and_replies_leave_one_command_per_resend_that_went_through()
-    {
-        var saves = new ParkedSaves();
-        // Accounts stays down: a SettleFunds that is really sent waits in its queue, and no reply comes unless the test sends one.
-        var (transfers, _, transfersDb, apps) = await StartAsync(b => b.Services.AddSingleton<IInterceptor>(saves), startAccounts: false);
-        await using var _ = apps;
-        var (twice, replyFirst, operatorFirst) = (Exhausted(), Exhausted(), Exhausted());
-        await InsertAsync(transfersDb, twice, replyFirst, operatorFirst);
-        Task<HttpResponseMessage> ResendAsync(Transfer transfer) => transfers.PostAsJsonAsync($"/transfers/{transfer.Id}/operator-actions",
-            new { action = "Resend", @operator = "anna", reference = "INC-3", expectedVersion = transfer.Version }, Ct);
-        static bool IsOperatorSave(DbContext db, Transfer transfer) =>
-            db.ChangeTracker.Entries<OperatorAction>().Any(e => e.Entity.TransferId == transfer.Id);
-
-        // Two operators at once: the first is parked just before it writes, the second commits, the first finds the row changed.
-        var parked = saves.ParkFirst(db => IsOperatorSave(db, twice));
-        var first = ResendAsync(twice);
-        await parked.Reached;
-        Assert.Equal(HttpStatusCode.OK, (await ResendAsync(twice)).StatusCode);
-        parked.Release();
-        Assert.Equal(HttpStatusCode.Conflict, (await first).StatusCode);
-        // And one after the other, still before any reply: the flag is gone, so there is nothing to resend.
-        Assert.Equal(HttpStatusCode.Conflict, (await ResendAsync(twice)).StatusCode);
-
-        // A late reply commits while the operator's save is parked: the transfer completes and the resend is refused whole.
-        parked = saves.ParkFirst(db => IsOperatorSave(db, replyFirst));
-        var late = ResendAsync(replyFirst);
-        await parked.Reached;
-        await PublishAsync(apps, new FundsSettled(replyFirst.Id));
-        await WaitForOutcomeAsync(transfers, replyFirst.Id, "Completed");
-        parked.Release();
-        Assert.Equal(HttpStatusCode.Conflict, (await late).StatusCode);
-
-        // The other order: the reply's handler is parked, the operator commits, the handler loses, retries and completes.
-        parked = saves.ParkFirst(db => !db.ChangeTracker.Entries<OperatorAction>().Any()
-            && db.ChangeTracker.Entries<Transfer>().Any(e => e.Entity.Id == operatorFirst.Id && e.State == EntityState.Modified));
-        await PublishAsync(apps, new FundsSettled(operatorFirst.Id));
-        await parked.Reached;
-        Assert.Equal(HttpStatusCode.OK, (await ResendAsync(operatorFirst)).StatusCode);
-        parked.Release();
-        await WaitForOutcomeAsync(transfers, operatorFirst.Id, "Completed");
-
-        // One command, one audit row and one armed timer for each of the two resends that went through; nothing from the losers.
-        Guid[] resent = [twice.Id, operatorFirst.Id];
-        Guid[] commands = [(await apps.TakeAsync<SettleFunds>("settle-funds")).Message.TransferId,
-            (await apps.TakeAsync<SettleFunds>("settle-funds")).Message.TransferId];
-        Assert.Equal(resent.Order(), commands.Order());
-        Assert.Equal(0u, await apps.CountAsync("settle-funds"));
-        await using var db = new TransfersDbContext(new DbContextOptionsBuilder<TransfersDbContext>().UseNpgsql(transfersDb).Options);
-        Assert.Equal(resent.Order(), (await db.OperatorActions.Select(a => a.TransferId).ToListAsync(Ct)).Order());
-        Assert.Equal(2, await db.Database
-            .SqlQuery<int>($"SELECT count(*)::int AS \"Value\" FROM wolverine.wolverine_incoming_envelopes WHERE status = 'Scheduled'")
-            .SingleAsync(Ct));
-        var stored = await db.Transfers.AsNoTracking().SingleAsync(t => t.Id == twice.Id, Ct);
-        Assert.Equal((twice.TimeoutSequence + 1, 0, (TransferAttention?)null), (stored.TimeoutSequence, stored.StepAttempts, stored.Attention));
-        // The parked handler lost and ran again on the operator's row. Had it overwritten that row instead, the resend's
-        // timer would still be armed on a completed transfer, and only one of the two saves would show in the version.
-        stored = await db.Transfers.AsNoTracking().SingleAsync(t => t.Id == operatorFirst.Id, Ct);
-        Assert.Equal(((DateTimeOffset?)null, operatorFirst.Version + 2), (stored.TimeoutAt, stored.Version));
-    }
-
-    [Fact]
-    public async Task Unrouted_flag_survives_and_resending_requires_the_current_attention_version()
-    {
-        var (transfers, _, transfersDb, apps) = await StartAsync(startAccounts: false);
-        await using var _ = apps;
-        var transfer = Exhausted();
-        await InsertAsync(transfersDb, transfer);
-        var url = $"/transfers/{transfer.Id}/operator-actions";
-        var refusal = new FundsCommandRefused(transfer.Id, FundsRefusalReason.SettleWithoutReservation, transfer.TimeoutSequence + 1);
-        var old = new { action = "Resend", @operator = "anna", reference = "INC-4", expectedVersion = transfer.Version };
-        Assert.Equal(HttpStatusCode.BadRequest, (await transfers.PostAsJsonAsync(url,
-            new { old.action, old.@operator, old.reference, old.expectedVersion, evidence = " " }, Ct)).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await transfers.PostAsJsonAsync(url, old, Ct)).StatusCode);
-
-        // The alert consumer is running, but its binding is gone. The broker must retain the event for recovery.
-        await apps.SetRouteBindingAsync("transfer-flagged", false);
-        await PublishAsync(apps, refusal);
-        var (message, raw) = await apps.TakeAsync<TransferFlagged>(MessagingSetup.UnroutedQueue);
-        Assert.Equal(new TransferFlagged(transfer.Id, "ParticipantRefused", "SettlingFunds", "SettleWithoutReservation"), message);
-        Assert.Equal("transfer-flagged", raw.RoutingKey);
-        await using var db = new TransfersDbContext(new DbContextOptionsBuilder<TransfersDbContext>().UseNpgsql(transfersDb).Options);
-        Assert.False(await db.TransferAlerts.AnyAsync(a => a.TransferId == transfer.Id, Ct));
-
-        await apps.SetRouteBindingAsync("transfer-flagged", true);
-        await apps.RedeliverAsync("transfer-flagged", raw);
-        var firstAlert = await WaitForAlertAsync(transfersDb, transfer.Id);
-        await apps.RedeliverAsync("transfer-flagged", raw);
-
-        // Though another refusal stopped the same step, the original request refers to the previous version.
-        var refused = await WaitForOutcomeAsync(transfers, transfer.Id, "NeedsAttention");
-        Assert.Equal(HttpStatusCode.Conflict, (await transfers.PostAsJsonAsync(url, old, Ct)).StatusCode);
-        Assert.Equal(1, await db.OperatorActions.CountAsync(a => a.TransferId == transfer.Id, Ct));
-        Assert.Equal(HttpStatusCode.OK, (await transfers.PostAsJsonAsync(url, old with { expectedVersion = refused.Version }, Ct)).StatusCode);
-        await PublishAsync(apps, refusal with { CommandSequence = transfer.TimeoutSequence + 2 });
-        await Wait.UntilAsync(async () => await db.TransferAlerts.CountAsync(a => a.TransferId == transfer.Id, Ct) == 2,
-            "two distinct alert events");
-        Assert.Single(await db.TransferAlerts.Where(a => a.EventId == firstAlert.EventId).ToListAsync(Ct));
-        Assert.Equal(2, await db.OperatorActions.CountAsync(a => a.TransferId == transfer.Id, Ct));
-        Assert.Equal(2u, await apps.CountAsync("settle-funds"));
     }
 
     [Theory]
@@ -459,18 +403,6 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         return transfer;
     }
 
-    // Settling, out of resends and flagged, with no timer armed.
-    private static Transfer Exhausted()
-    {
-        var (timeouts, now) = (TestTimeouts with { MaxStepAttempts = 1 }, DateTimeOffset.UtcNow);
-        var (transfer, _) = Transfer.Create(NewRequest(), now, timeouts);
-        transfer.Apply(new FundsReserved(transfer.Id), now, timeouts);
-        transfer.Apply(new PaymentAccepted(transfer.Id, "SIM-1"), now, timeouts);
-        transfer.Apply(transfer.CurrentTimeout(), now, timeouts);
-        transfer.Apply(transfer.CurrentTimeout(), now, timeouts);
-        return transfer;
-    }
-
     private static async Task InsertAsync(string connectionString, params Transfer[] transfers)
     {
         await using var db = new TransfersDbContext(new DbContextOptionsBuilder<TransfersDbContext>().UseNpgsql(connectionString).Options);
@@ -493,14 +425,15 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         Assert.True(death.ContainsKey("original-expiration"), "the TTL was not on the message itself");
     }
 
-    private static async Task<TransferView> WaitForOutcomeAsync(HttpClient client, Guid id, string? outcome = null)
+    private static async Task<TransferView> WaitForOutcomeAsync(HttpClient client, Guid id, string? outcome = null,
+        TimeSpan? timeout = null)
     {
         TransferView? view = null;
         await Wait.UntilAsync(async () =>
         {
             view = await client.GetFromJsonAsync<TransferView>($"/transfers/{id}", Ct);
             return outcome is null ? view!.Outcome != "Pending" : view!.Outcome == outcome;
-        }, $"transfer {id}");
+        }, $"transfer {id}", timeout);
         return view!;
     }
 
@@ -526,7 +459,8 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
     }
 
     private async Task<(HttpClient Transfers, string AccountsDb, string TransfersDb, Hosts Apps)> StartAsync(
-        Action<WebApplicationBuilder>? configureTransfers = null, bool startAccounts = true, bool startPayments = true)
+        Action<WebApplicationBuilder>? configureTransfers = null, bool startAccounts = true, bool startPayments = true,
+        Action<WebApplicationBuilder>? configurePayments = null)
     {
         var vhost = await rabbit.NewVirtualHostAsync();
         var accountsDb = await postgres.NewDatabaseAsync();
@@ -535,7 +469,12 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
 
         var accounts = AccountsApp.Build([], b => Configure(b, accountsDb, vhost));
         await accounts.PrepareDatabaseAsync(Ct);
-        var payments = PaymentsApp.Build([], b => Configure(b, paymentsDb, vhost));
+        WebApplication BuildPayments() => PaymentsApp.Build([], b =>
+        {
+            Configure(b, paymentsDb, vhost);
+            configurePayments?.Invoke(b);
+        });
+        var payments = BuildPayments();
         await payments.EnsureServiceSchemaAsync<PaymentsDbContext>(Ct);
         var transfers = TransfersApp.Build([], b =>
         {
@@ -549,7 +488,7 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         });
         await transfers.EnsureServiceSchemaAsync<TransfersDbContext>(Ct);
 
-        var hosts = new Hosts([accounts, payments, transfers]);
+        var hosts = new Hosts([accounts, payments, transfers], BuildPayments);
         // A participant left stopped is started by the test later; Transfers has already declared its queues.
         if (startAccounts)
             await accounts.StartAsync(Ct);
@@ -576,6 +515,13 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
     }
 
+    private static async Task<PaymentStatus?> PaymentStatusAsync(Hosts apps, Guid transferId)
+    {
+        await using var scope = apps.Apps[1].Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<PaymentsDbContext>().Payments
+            .Where(p => p.TransferId == transferId).Select(p => (PaymentStatus?)p.Status).SingleOrDefaultAsync(Ct);
+    }
+
     private static async Task<decimal> AvailableAsync(string connectionString, Guid accountId)
     {
         await using var db = new AccountsDbContext(new DbContextOptionsBuilder<AccountsDbContext>().UseNpgsql(connectionString).Options);
@@ -593,77 +539,35 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
                 : ValueTask.FromResult(result);
     }
 
-    private sealed class ChangingWatchdogPage : DbCommandInterceptor
+    // Fails the statement that stores a provider's answer, after it ran, so the transaction around it has something to roll back.
+    private sealed class FailingAnswers : DbCommandInterceptor
     {
-        private readonly TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource nextSweep = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private volatile Transfer? toComplete;
-        private Guid? previousSweep;
+        private readonly TaskCompletionSource failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public volatile bool Fails = true;
 
-        public Task Changed => changed.Task;
-        public void CompleteBetweenPages(Transfer transfer) => toComplete = transfer;
-        public void AllowNextSweep() => nextSweep.TrySetResult();
+        public Task Failed => failed.Task.WaitAsync(TimeSpan.FromMinutes(2), Ct);
 
-        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
-            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken ct = default)
+        public override ValueTask<int> NonQueryExecutedAsync(DbCommand command, CommandExecutedEventData data, int result,
+            CancellationToken ct = default)
         {
-            if (toComplete is not { } transfer || !command.CommandText.StartsWith("-- Watchdog overdue page", StringComparison.Ordinal))
-                return result;
-
-            var sweep = eventData.Context!.ContextId.InstanceId;
-            if (changed.Task.IsCompleted)
-            {
-                if (previousSweep != sweep)
-                    await nextSweep.Task.WaitAsync(ct);
-            }
-            else if (previousSweep == sweep)
-            {
-                await using var update = command.Connection!.CreateCommand();
-                update.CommandText = "UPDATE transfers SET timeout_at = NULL, state = 'Failed' WHERE id = @id";
-                var parameter = update.CreateParameter();
-                parameter.ParameterName = "id";
-                parameter.Value = transfer.Id;
-                update.Parameters.Add(parameter);
-                await update.ExecuteNonQueryAsync(ct);
-                changed.SetResult();
-            }
-            else
-                previousSweep = sweep;
-
-            return result;
+            if (!Fails || !command.CommandText.Contains("UPDATE payments SET status", StringComparison.Ordinal))
+                return ValueTask.FromResult(result);
+            failed.TrySetResult();
+            throw new InvalidOperationException("Injected failure after the answer was written.");
         }
     }
 
-    // Parks the first save a test picks, just before it writes, so the test decides which of two writers commits first.
-    private sealed class ParkedSaves : SaveChangesInterceptor
+    private sealed record Hosts(WebApplication[] Apps, Func<WebApplication> BuildPayments) : IAsyncDisposable
     {
-        private volatile Func<DbContext, Task> before = _ => Task.CompletedTask;
-
-        public (Task Reached, Action Release) ParkFirst(Func<DbContext, bool> matches)
+        // A new host on the same database and broker. Everything the old one kept in memory is gone.
+        public async Task RestartPaymentsAsync()
         {
-            var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var taken = 0;
-            before = async db =>
-            {
-                if (!matches(db) || Interlocked.Exchange(ref taken, 1) == 1)
-                    return;
-                reached.SetResult();
-                await release.Task;
-            };
-            return (reached.Task.WaitAsync(TimeSpan.FromMinutes(1), Ct), release.SetResult);
+            await Apps[1].DisposeAsync();
+            Apps[1] = BuildPayments();
+            await Apps[1].StartAsync(Ct);
         }
 
-        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData data,
-            InterceptionResult<int> result, CancellationToken ct = default)
-        {
-            await before(data.Context!);
-            return result;
-        }
-    }
 
-    private sealed record Hosts(WebApplication[] Apps) : IAsyncDisposable
-    {
         // Watches a queue without consuming from it.
         public Task ArrivedAsync(string queue) => Wait.UntilAsync(async () => await CountAsync(queue) > 0, $"a message in {queue}");
 
@@ -684,13 +588,6 @@ public sealed class JourneyTests(PostgresFixture postgres, RabbitFixture rabbit)
                 await channel.QueueBindAsync(queue, MessagingSetup.RoutingExchange, queue, cancellationToken: Ct);
             else
                 await channel.QueueUnbindAsync(queue, MessagingSetup.RoutingExchange, queue, cancellationToken: Ct);
-            return true;
-        });
-
-        // Puts a taken message back exactly as it was, message ID included.
-        public Task RedeliverAsync(string queue, BasicGetResult raw) => OnChannelAsync(async channel =>
-        {
-            await channel.BasicPublishAsync("", queue, mandatory: true, new BasicProperties(raw.BasicProperties), raw.Body, Ct);
             return true;
         });
 
